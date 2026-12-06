@@ -1,0 +1,53 @@
+# Job queue and worker settings. Every entry has value, source and approved_by.
+# Read by the API (when it queues jobs) and by every worker (`python cli.py worker`).
+# Restart the API and workers after changing them.
+time_limit_seconds:
+  value: 600
+  source: design (10-minute ceiling for any inference)
+  approved_by: pending Penser
+  note: Limit for one attempt of one job. A job still running after this is marked failed,
+    its results are never written, and it is retried as below.
+max_attempts:
+  value: 3
+  source: engineering default
+  approved_by: n/a
+  note: Attempts per job, the first included. After the last failed attempt the job stays failed.
+retry_backoff_seconds:
+  value: 30
+  source: engineering default
+  approved_by: n/a
+  note: Wait before the first retry. Each later retry waits twice as long as the one before.
+retry_backoff_max_seconds:
+  value: 600
+  source: engineering default
+  approved_by: n/a
+  note: Longest wait between retries.
+heartbeat_seconds:
+  value: 10
+  source: engineering default
+  approved_by: n/a
+  note: How often a worker confirms it is still running its job.
+lease_timeout_seconds:
+  value: 60
+  source: engineering default
+  approved_by: n/a
+  note: A running job with no heartbeat for this long belonged to a worker that stopped; it can
+    be claimed again (counted as a failed attempt). Must be at least twice heartbeat_seconds.
+poll_seconds:
+  value: 1
+  source: engineering default
+  approved_by: n/a
+  note: How often an idle worker looks for a new job.
+shutdown_grace_seconds:
+  value: 30
+  source: engineering default
+  approved_by: n/a
+  note: On shutdown a worker finishes its current job if it can within this time; otherwise it
+    puts the job back in the queue (not counted as an attempt) and stops.
+path_chunk_claims:
+  value: 25
+  source: engineering default
+  approved_by: n/a
+  note: Claims per background job when the over-time paths of many claims are computed after a
+    recalculation, a batch estimate or init-db. Small, so a waiting examiner's job (which runs
+    first) never waits long behind one.

@@ -1,0 +1,35 @@
+# Local PostgreSQL for the claims app. Settings come from .env (see .env.example).
+# The port is published on 127.0.0.1 only, and the data lives in a named Docker volume.
+#   docker compose up -d --wait     start (waits until healthy)
+#   docker compose stop             stop; the data stays in the volume
+name: claim-complexity
+
+services:
+  postgres:
+    image: postgres:17.12        # keep in step with .github/workflows/ci.yml
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+      # C collation compares and sorts text byte by byte, as SQLite did, on every OS
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+      # read on first start by docker/postgres/initdb/10-create-roles.sh
+      DB_OWNER_USER: ${DB_OWNER_USER:?set DB_OWNER_USER in .env}
+      DB_OWNER_PASSWORD: ${DB_OWNER_PASSWORD:?set DB_OWNER_PASSWORD in .env}
+      DB_APP_USER: ${DB_APP_USER:?set DB_APP_USER in .env}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?set DB_APP_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:?set POSTGRES_PORT in .env}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # over TCP, so it passes only after first-start setup (the roles) has finished
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+volumes:
+  pgdata:

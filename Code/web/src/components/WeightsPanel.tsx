@@ -1,7 +1,9 @@
 import { Fragment, useState } from "react";
-import { WEIGHT_LABELS } from "../lib/config";
+import { weightLabels, useComplexityModel } from "../lib/complexityModel";
+import { modelLabel, useCostModel } from "../lib/costModel";
 import { formatFraction, formatTimestamp, MISSING } from "../lib/format";
-import { useSettings } from "../lib/settingsContext";
+import { useSettings, type Recalculation } from "../lib/settingsContext";
+import { jobFinished } from "../lib/useJob";
 import { approvalStatus, normalise, WEIGHT_KEYS } from "../lib/weights";
 import { StatusLabel } from "./Badges";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -10,13 +12,45 @@ import { ErrorState, LoadingState } from "./StateViews";
 
 const SLIDER_MAX = 1; // UI range for raw weights; the backend normalises any non-negative values
 
-type SaveState = { kind: "idle" } | { kind: "saving" } | { kind: "done"; version: number; recalculated: number } | { kind: "error"; message: string };
+type SaveState = { kind: "idle" } | { kind: "saving" } | { kind: "error"; message: string };
+
+/** The status of the last Save's recalculation, as one line. */
+function recalculationText(r: Recalculation): string {
+  const head = `Saved as version ${r.version} · `;
+  if (r.error) return `${head}Recalculation status unavailable`;
+  switch (r.job.status) {
+    case "queued": return `${head}Recalculation queued`;
+    case "running": return `${head}Recalculating open and reopened claims`;
+    case "succeeded":
+      return `${head}${(r.job.result?.claims_recalculated ?? 0).toLocaleString("en-US")} open and reopened claims recalculated`;
+    case "failed": return `${head}Recalculation failed`;
+    case "cancelled": return `${head}Recalculation replaced by a newer save`;
+  }
+}
+
+function RecalculationStatus({ r }: { r: Recalculation }) {
+  const failed = Boolean(r.error) || r.job.status === "failed";
+  if (failed) return <p role="alert" className="text-sm text-accent-dark">{recalculationText(r)}</p>;
+  return (
+    <p role="status" className="flex items-center gap-2 text-sm text-navy-700" data-testid="recalculation-status">
+      {!jobFinished(r.job) && (
+        <span className="h-3 w-3 shrink-0 rounded-full border-2 border-slate-300 border-t-navy-600 motion-safe:animate-spin" aria-hidden="true" />
+      )}
+      {recalculationText(r)}
+    </p>
+  );
+}
 
 /** Shared complexity-weights panel. Sliders only change a local preview; Save is explicit. */
 export function WeightsPanel() {
   const s = useSettings();
+  const costModel = useCostModel();
+  const WEIGHT_LABELS = weightLabels(useComplexityModel());
+  // a trained cost model applies inflation when it is trained, so the rate can't change here
+  const inflationLocked = costModel !== null && !costModel.supports_live_inflation;
   const [confirming, setConfirming] = useState(false);
   const [state, setState] = useState<SaveState>({ kind: "idle" });
+  const [dismissed, setDismissed] = useState<number | null>(null);   // Reset hides a finished recalculation's line
 
   if (s.loading && !s.saved) return <LoadingState label="Loading settings…" />;
   if (s.error && !s.saved) return <ErrorState error={s.error} onRetry={s.reloadSaved} />;
@@ -30,11 +64,13 @@ export function WeightsPanel() {
   const infMax = saved.limits.annual_inflation_rate_max;
   const infMin = saved.limits.annual_inflation_rate_min;
 
+  const recalculation = s.recalculation && s.recalculation.job.id !== dismissed ? s.recalculation : null;
+
   const doSave = async () => {
     setState({ kind: "saving" });
     try {
-      const res = await s.save();
-      setState({ kind: "done", version: res.settings.version, recalculated: res.claims_recalculated });
+      await s.save();
+      setState({ kind: "idle" });
     } catch (e) {
       setState({ kind: "error", message: e instanceof Error ? e.message : "Save failed." });
     } finally {
@@ -96,9 +132,12 @@ export function WeightsPanel() {
           <span className="text-base font-semibold tabular-nums text-charcoal" data-testid="inflation-value">{formatFraction(s.draftInflation)}</span>
         </div>
         <input id="w-inflation" type="range" min={infMin} max={infMax} step={0.0025} value={s.draftInflation}
-          onChange={(e) => s.setInflation(Number(e.target.value))} className="mt-1 w-full accent-navy-700" />
-        <p className="text-xs text-slate-500">
-          {saved.annual_inflation_rate.source} · {saved.annual_inflation_rate.approved_by} · applies to cost estimates on Save, not previewed
+          onChange={(e) => s.setInflation(Number(e.target.value))} className="mt-1 w-full accent-navy-700 disabled:opacity-50"
+          disabled={inflationLocked} aria-describedby="w-inflation-note" />
+        <p id="w-inflation-note" className="text-xs text-slate-500" data-testid="inflation-note">
+          {inflationLocked
+            ? <>The {modelLabel(costModel?.name)} applies this rate when it is trained. To change it, edit config/weights.yaml and run <code>python cli.py train-cost-model</code>.</>
+            : <>{saved.annual_inflation_rate.source} · {saved.annual_inflation_rate.approved_by} · applies to cost estimates on Save, not previewed</>}
         </p>
       </fieldset>
 
@@ -115,7 +154,11 @@ export function WeightsPanel() {
           </div>
         )}
         <div className="flex gap-2">
-          <button type="button" className="btn-secondary" onClick={() => { s.reset(); setState({ kind: "idle" }); }} disabled={!changed && !s.invalid}>
+          <button type="button" className="btn-secondary" disabled={!changed && !s.invalid} onClick={() => {
+            s.reset();
+            setState({ kind: "idle" });
+            if (s.recalculation && jobFinished(s.recalculation.job)) setDismissed(s.recalculation.job.id);
+          }}>
             Reset
           </button>
           <button type="button" className="btn-primary" onClick={() => setConfirming(true)}
@@ -124,11 +167,7 @@ export function WeightsPanel() {
           </button>
         </div>
         {changed && !s.invalid && <p className="text-xs text-slate-500">Reset returns to the last saved settings.</p>}
-        {state.kind === "done" && (
-          <p role="status" className="text-sm text-navy-700">
-            Saved as version {state.version} · {state.recalculated.toLocaleString("en-US")} open and reopened claims recalculated
-          </p>
-        )}
+        {recalculation && state.kind !== "error" && <RecalculationStatus r={recalculation} />}
         {state.kind === "error" && <p role="alert" className="text-sm text-accent-dark">Save failed. {state.message}</p>}
       </div>
 

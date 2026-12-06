@@ -145,6 +145,12 @@ def test_loss_agent_split_and_xy_merge(cleaned):
     assert pd.api.types.is_datetime64_any_dtype(diary["Due Date"]) and diary["Due Date"].notna().all()
 
 
+def test_claim_type_kept_and_unused_columns_dropped(cleaned):
+    claims, *_ = cleaned
+    assert "Claim Type" in claims.columns and claims["Claim Type"].notna().all()
+    assert not {"Body Part", "Date Reported", "Date of Loss"} & set(claims.columns)
+
+
 # ---------------------------------------------------------------- features
 def test_features_have_no_diary_counts(feats):
     banned = re.compile(r"(task|diary|touch|activity).*(count|num|n_)|^n_", re.I)

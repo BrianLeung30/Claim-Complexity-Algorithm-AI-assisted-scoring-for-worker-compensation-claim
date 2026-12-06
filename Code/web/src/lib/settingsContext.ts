@@ -1,5 +1,13 @@
 import { createContext, useContext } from "react";
-import type { Weights, WeightKey, WeightsResponse, WeightsUpdateResponse } from "../types/api";
+import type { Job, Weights, WeightKey, WeightsResponse, WeightsUpdateResponse } from "../types/api";
+
+/** The last Save's recalculation (a backend job), followed until it finishes. */
+export interface Recalculation {
+  version: number;
+  job: Job;
+  /** Set when the job's status could not be read. */
+  error: Error | null;
+}
 
 export interface SettingsContextValue {
   saved: WeightsResponse | null;
@@ -18,7 +26,9 @@ export interface SettingsContextValue {
   inflationChanged: boolean;
   invalid: string | null;
   save: () => Promise<WeightsUpdateResponse>;
-  /** Increments after a successful save so dashboards refetch. */
+  /** Null until the first Save. */
+  recalculation: Recalculation | null;
+  /** Increments after a successful save, and again when its recalculation succeeds, so dashboards refetch. */
   dataVersion: number;
   panelOpen: boolean;
   setPanelOpen: (open: boolean) => void;

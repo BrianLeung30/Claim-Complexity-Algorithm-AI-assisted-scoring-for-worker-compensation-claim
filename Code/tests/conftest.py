@@ -1,12 +1,26 @@
-"""Synthetic fixture shaped like the raw joined extract. Never touches the real file."""
+"""Synthetic fixture shaped like the raw joined extract. Never touches the real file.
+
+Database tests run in a throwaway PostgreSQL database that the test session creates and drops
+(fixtures pg_test_db and pg), on the server from the settings (environment variables over .env);
+never the development database.
+"""
 from __future__ import annotations
 
+import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
+from sqlalchemy import (Column, ForeignKeyConstraint, Index, MetaData, Table, UniqueConstraint, create_engine,
+                        select)
+from sqlalchemy.engine import URL, Engine
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.pool import NullPool
 
+from backend import db
+from backend.settings import DatabaseSettings, SettingsError
 from models import baseline
 from pipeline import clean, features
 
@@ -132,3 +146,112 @@ def cfg():
     c = baseline.load_config(ROOT / "config" / "weights.yaml")
     c["min_n"] = 10
     return c
+
+
+# ---------------------------------------------------------------- PostgreSQL test database
+@dataclass
+class PgDatabase:
+    """The test database: an owner engine (migrations, loading data) and an app engine (what
+    the backend connects as). Reset to an empty, current schema for each test."""
+    name: str
+    settings: DatabaseSettings
+    owner: Engine
+    app: Engine
+
+    def url(self, role: str = "app") -> URL:
+        return self.settings.url(role, self.name)
+
+
+@pytest.fixture(scope="session")
+def pg_test_db():
+    """A throwaway database for this test session, created by the owner role on the server in
+    the settings and dropped at the end. Never the development database."""
+    try:
+        settings = DatabaseSettings.load()
+    except SettingsError as e:
+        pytest.fail(f"{e} The database tests need PostgreSQL: `docker compose up -d --wait`.", pytrace=False)
+    name = f"{settings.database}_test_{uuid.uuid4().hex[:10]}"
+    assert name != settings.database
+    admin = create_engine(settings.url("owner", "postgres"), isolation_level="AUTOCOMMIT", poolclass=NullPool)
+    q = admin.dialect.identifier_preparer.quote
+    try:
+        with admin.connect() as conn:
+            conn.exec_driver_sql(f"CREATE DATABASE {q(name)} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+            # the same database privileges as the development database (docker/postgres/initdb)
+            conn.exec_driver_sql(f"REVOKE ALL ON DATABASE {q(name)} FROM PUBLIC")
+            conn.exec_driver_sql(f"GRANT CONNECT ON DATABASE {q(name)} TO {q(settings.app_user)}")
+    except OperationalError as e:
+        reason = str(e.orig).strip().splitlines()[0] if e.orig else type(e).__name__
+        pytest.fail(f"cannot use PostgreSQL at {settings.host}:{settings.port} as {settings.owner_user} "
+                    f"({reason}). Start it with `docker compose up -d --wait`.", pytrace=False)
+    try:
+        yield name, settings
+    finally:
+        with admin.connect() as conn:
+            conn.exec_driver_sql(f"DROP DATABASE IF EXISTS {q(name)} WITH (FORCE)")
+        admin.dispose()
+
+
+@pytest.fixture
+def pg(pg_test_db):
+    """The session's test database with an empty, current schema."""
+    name, settings = pg_test_db
+    owner = db.make_engine(settings.url("owner", name))
+    app = db.make_engine(settings.url("app", name))
+    try:
+        db.reset_schema(owner)
+        yield PgDatabase(name, settings, owner, app)
+    finally:
+        app.dispose()
+        owner.dispose()
+
+
+def run_jobs(app) -> list:
+    """Run every job that is due, in this process, as a worker would (backend/worker.py), with the
+    app's queue and scoring service. Returns the jobs as they ended."""
+    from backend.worker import Worker
+    return Worker(app.state.queue, app.state.service, worker_id="test-worker").run_until_idle()
+
+
+# ---------------------------------------------------------------- old SQLite databases
+# estimate columns added when the cost and complexity models became swappable
+LATER_ESTIMATE_COLUMNS = ("cost_mean", "cost_model", "cost_model_version", "snapshot_day", "cost_details",
+                          "complexity_model", "complexity_model_version", "complexity_snapshot_day",
+                          "complexity_details")
+
+
+def sqlite_database(path, claims=(), estimates=(), *, later_columns: bool = True,
+                    confidence_required: bool = False) -> None:
+    """Write a SQLite database shaped like the ones the app used before PostgreSQL, with its
+    append-only triggers and the given rows (as db.claim_rows / db.estimate_rows make them).
+    later_columns=False leaves out LATER_ESTIMATE_COLUMNS, and confidence_required=True makes
+    cost_confidence NOT NULL, as older databases had them."""
+    md = MetaData()
+    claims_t = db.Claim.__table__.to_metadata(md)
+    cols = [Column(c.name, c.type, primary_key=c.primary_key,
+                   nullable=c.nullable and not (confidence_required and c.name == "cost_confidence"))
+            for c in db.Estimate.__table__.columns if later_columns or c.name not in LATER_ESTIMATE_COLUMNS]
+    est_t = Table("estimates", md, *cols, ForeignKeyConstraint(["claim_num"], ["claims.claim_num"]),
+                  UniqueConstraint("claim_num", "import_key", name="uq_estimate_import"),
+                  Index("ix_estimates_claim_latest", "claim_num", "id"))
+    engine = create_engine(f"sqlite:///{path}", poolclass=NullPool)
+    try:
+        md.create_all(engine)
+        with engine.begin() as conn:
+            for event in ("UPDATE", "DELETE"):
+                conn.exec_driver_sql(f"CREATE TRIGGER estimates_no_{event.lower()} BEFORE {event} ON estimates "
+                                     "BEGIN SELECT RAISE(ABORT, 'estimates are append-only'); END")
+            if claims:
+                conn.execute(claims_t.insert(), list(claims))
+            if estimates:
+                keep = set(est_t.c.keys())
+                conn.execute(est_t.insert(), [{k: v for k, v in r.items() if k in keep} for r in estimates])
+    finally:
+        engine.dispose()
+
+
+def table_rows(engine: Engine, table: Table, columns: list[str] | None = None) -> list[tuple]:
+    """Every row of ``table`` (typed as in backend/db.py), in primary key order."""
+    cols = [table.c[c] for c in (columns or table.c.keys())]
+    with engine.connect() as conn:
+        return [tuple(r) for r in conn.execute(select(*cols).order_by(*table.primary_key.columns))]

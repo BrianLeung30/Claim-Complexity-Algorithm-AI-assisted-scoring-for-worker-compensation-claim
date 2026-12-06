@@ -3,8 +3,8 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import App from "../App";
 import { hrefFor } from "../lib/router";
-import { detail, mockBackend, weights, workload, type RequestRecord } from "../test/fixtures";
-import type { WeightsResponse } from "../types/api";
+import { detail, job, jobSequence, mockBackend, weights, workload, type RequestRecord } from "../test/fixtures";
+import type { Job, WeightsResponse } from "../types/api";
 
 function saved(version: number): WeightsResponse {
   const w = structuredClone(weights);
@@ -12,14 +12,19 @@ function saved(version: number): WeightsResponse {
   return w;
 }
 
-function setup(hash: string, put: "ok" | "fail" = "ok") {
+const RECALCULATED: Partial<Job>[] = [{ status: "running" }, { status: "succeeded", result: { claims_recalculated: 17 } }];
+
+function setup(hash: string, put: "ok" | "fail" = "ok", recalculation: Partial<Job>[] = RECALCULATED) {
   let current = saved(3);
+  const recalc = jobSequence(7, "recalculate", recalculation.map((s) => ({ weights_version: 4, ...s })));
   const calls = mockBackend((url) => {
     if (url.pathname === "/weights" && url.method === "PUT") {
       if (put === "fail") return { status: 422, body: { detail: "complexity weights must not sum to zero" } };
       current = saved(4);
-      return { body: { settings: current, claims_recalculated: 17 } };
+      // saved at once; the recalculation is a queued job (202)
+      return { status: 202, body: { settings: current, job: job({ id: 7, weights_version: 4 }) } };
     }
+    if (url.pathname === "/jobs/7") return { body: recalc.next() };
     if (url.pathname === "/weights") return { body: current };
     if (url.pathname.startsWith("/claims/")) return { body: detail() };
     if (url.pathname === "/workload") return { body: workload() };
@@ -173,12 +178,56 @@ describe("Model weights", () => {
     expect(puts(calls)).toHaveLength(0);
     await user.click(within(panel()).getByRole("button", { name: "Save" }));
     await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Save settings" }));
-    expect(await within(panel()).findByRole("status")).toHaveTextContent("Saved as version 4 · 17 open and reopened claims recalculated");
+    await waitFor(() => expect(within(panel()).getByRole("status"))
+      .toHaveTextContent("Saved as version 4 · 17 open and reopened claims recalculated"));
     expect(puts(calls)).toHaveLength(1);
     expect(JSON.parse(puts(calls)[0]!.body!)).toEqual({ duration: 0.7, medical_intensity: 0.1, time_loss: 0.1, legal: 0.1 });
     await waitFor(() => expect(within(panel()).getByTestId("config-version")).toHaveTextContent("4"));
     expect(screen.getByText(/Version 4/)).toBeInTheDocument();                // read-only summary refreshed
     expect(within(panel()).getByTestId("baseline-status")).toHaveTextContent("pending Penser approval");
+  });
+
+  it("shows the recalculation's status until it succeeds, then refreshes the dashboards", async () => {
+    const user = userEvent.setup();
+    const calls = setup("#/settings", "ok", [{ status: "queued" }, { status: "running", attempts: 1 },
+      { status: "succeeded", attempts: 1, result: { claims_recalculated: 1234 } }]);
+    await within(await waitFor(() => panel())).findByTestId("config-version");
+    slide("Duration", "0.7");
+    await user.click(within(panel()).getByRole("button", { name: "Save" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Save settings" }));
+    const settingsLoads = () => calls.filter((c) => c.pathname === "/weights" && c.method === "GET").length;
+    expect(await within(panel()).findByRole("status")).toHaveTextContent("Saved as version 4 · Recalculation queued");
+    await waitFor(() => expect(within(panel()).getByRole("status")).toHaveTextContent("Saved as version 4 · Recalculating open and reopened claims"));
+    const before = settingsLoads();
+    await waitFor(() => expect(within(panel()).getByRole("status"))
+      .toHaveTextContent("Saved as version 4 · 1,234 open and reopened claims recalculated"));
+    await waitFor(() => expect(settingsLoads()).toBeGreaterThan(before));          // dashboards load the new estimates
+    expect(calls.filter((c) => c.pathname === "/jobs/7")).toHaveLength(3);         // polled until it finished
+    expect(calls.filter((c) => c.pathname.startsWith("/jobs")).every((c) => c.method === "GET")).toBe(true);
+    expect(puts(calls)).toHaveLength(1);
+  });
+
+  it("shows when the recalculation fails", async () => {
+    const user = userEvent.setup();
+    setup("#/settings", "ok", [{ status: "failed", attempts: 3, error: "RuntimeError" }]);
+    await within(await waitFor(() => panel())).findByTestId("config-version");
+    slide("Legal", "0.9");
+    await user.click(within(panel()).getByRole("button", { name: "Save" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Save settings" }));
+    expect(await within(panel()).findByRole("alert")).toHaveTextContent("Saved as version 4 · Recalculation failed");
+    expect(within(panel()).queryByRole("status")).not.toBeInTheDocument();
+    expect(within(panel()).getByTestId("config-version")).toHaveTextContent("4");  // the settings themselves were saved
+  });
+
+  it("says when a newer save replaced the recalculation", async () => {
+    const user = userEvent.setup();
+    setup("#/settings", "ok", [{ status: "cancelled", replaced_by: 8, error: "replaced by a newer request" }]);
+    await within(await waitFor(() => panel())).findByTestId("config-version");
+    slide("Legal", "0.9");
+    await user.click(within(panel()).getByRole("button", { name: "Save" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(within(panel()).getByRole("status"))
+      .toHaveTextContent("Saved as version 4 · Recalculation replaced by a newer save"));
   });
 
   it("sends only the inflation rate when only inflation changed", async () => {

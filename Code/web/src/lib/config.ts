@@ -27,6 +27,9 @@ export function complexityBand(score: number): ComplexityBand {
 /** Injury-year charts open on this many most recent injury years; "All years" shows the rest. */
 export const RECENT_INJURY_YEARS = 6;
 
+/** Following a backend job: first check after `firstMs`, then twice as long each time, up to `maxMs`. */
+export const JOB_POLL = { firstMs: 250, maxMs: 2000 } as const;
+
 export const PAGE_SIZE_OPTIONS = [25, 50, 100];
 export const DEFAULT_PAGE_SIZE = 50;
 

@@ -1,5 +1,6 @@
 import { Table, TableBody, TableCell, TableHead, TableHeaderCell, TableRow } from "./tremor";
-import { formatCostRange, formatCurrency, formatPercent, formatTimestamp } from "../lib/format";
+import { formatCostRange, formatCurrency, formatTimestamp } from "../lib/format";
+import { modelLabel } from "../lib/costModel";
 import type { EstimateRecord } from "../types/api";
 import { ComplexityBadge } from "./Badges";
 import { SectionCard } from "./SectionCard";
@@ -20,7 +21,8 @@ export function EstimateHistory({ history }: { history: EstimateRecord[] }) {
                 <TableHeaderCell>Complexity</TableHeaderCell>
                 <TableHeaderCell>Cost range</TableHeaderCell>
                 <TableHeaderCell>Median</TableHeaderCell>
-                <TableHeaderCell className="text-right">Baseline confidence</TableHeaderCell>
+                <TableHeaderCell>Average</TableHeaderCell>
+                <TableHeaderCell>Cost model</TableHeaderCell>
               </TableRow>
             </TableHead>
             <TableBody>
@@ -31,7 +33,8 @@ export function EstimateHistory({ history }: { history: EstimateRecord[] }) {
                   <TableCell><ComplexityBadge score={h.complexity.score} /></TableCell>
                   <TableCell className="tabular-nums text-charcoal">{formatCostRange(h.cost.low, h.cost.high)}</TableCell>
                   <TableCell className="tabular-nums text-charcoal">{formatCurrency(h.cost.median)}</TableCell>
-                  <TableCell className="text-right tabular-nums text-charcoal">{formatPercent(h.cost.confidence)}</TableCell>
+                  <TableCell className="tabular-nums text-charcoal">{formatCurrency(h.cost.mean ?? null)}</TableCell>
+                  <TableCell className="text-charcoal">{modelLabel(h.cost.model)}</TableCell>
                 </TableRow>
               ))}
             </TableBody>

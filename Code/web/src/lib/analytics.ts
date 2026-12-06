@@ -13,6 +13,8 @@ export interface Totals {
   claims: number;
   averageComplexity: number | null;
   predictedMedian: number | null;
+  /** Sum of average (expected) costs; null when the cost model gives none. */
+  predictedMean: number | null;
   incurredToDate: number | null;
   claimsWithFinancials: number;
   finalCost: number | null;
@@ -26,6 +28,7 @@ export function totals(groups: AnalyticsGroup[]): Totals {
     claims: groups.reduce((s, g) => s + g.claim_count, 0),
     averageComplexity: est > 0 ? wsum / est : null,
     predictedMedian: sumKnown(groups.map((g) => g.total_predicted_median_cost)),
+    predictedMean: sumKnown(groups.map((g) => g.total_predicted_mean_cost ?? null)),
     incurredToDate: sumKnown(groups.map((g) => g.total_incurred_to_date)),
     claimsWithFinancials: groups.reduce((s, g) => s + g.claims_with_financials, 0),
     finalCost: sumKnown(groups.map((g) => g.total_final_cost)),

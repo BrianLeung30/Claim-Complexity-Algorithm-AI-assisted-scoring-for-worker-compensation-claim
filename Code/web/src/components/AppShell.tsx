@@ -1,4 +1,6 @@
 import type { ReactNode } from "react";
+import { isLookupComplexity, useComplexityModel } from "../lib/complexityModel";
+import { isLookup, useCostModel } from "../lib/costModel";
 import { hrefFor, type Route } from "../lib/router";
 import { useSettings } from "../lib/settingsContext";
 import { StatusLabel } from "./Badges";
@@ -18,6 +20,10 @@ function activeKey(route: Route): string {
 export function AppShell({ route, title, children }: { route: Route; title: string; children: ReactNode }) {
   const active = activeKey(route);
   const { previewWeights, panelOpen, setPanelOpen } = useSettings();
+  const costModel = useCostModel();
+  const complexityModel = useComplexityModel();
+  const trainedCost = !isLookup(costModel);
+  const trainedComplexity = complexityModel !== null && !isLookupComplexity(complexityModel.name);
   const showPanelToggle = route.page !== "settings";
   const panelVisible = panelOpen && showPanelToggle;
   return (
@@ -62,9 +68,16 @@ export function AppShell({ route, title, children }: { route: Route; title: stri
                 Weights preview · not saved
               </StatusLabel>
             )}
-            <StatusLabel title="Preliminary baseline estimates from early data, not validated production predictions">
-              Baseline · Early Data
-            </StatusLabel>
+            {!trainedCost && !trainedComplexity ? (
+              <StatusLabel title="Preliminary baseline estimates from early data, not validated production predictions">
+                Baseline · Early Data
+              </StatusLabel>
+            ) : (
+              <StatusLabel testId="model-banner"
+                title="Trained models are validated on a held-out injury year; baseline estimates are preliminary lookup tables. Cost and complexity are separate estimates.">
+                Cost: {trainedCost ? "trained model" : "baseline"} · Complexity: {trainedComplexity ? "trained model" : "baseline"}
+              </StatusLabel>
+            )}
             {showPanelToggle && (
               <button type="button" className="btn-secondary py-1 text-xs" aria-expanded={panelVisible} aria-controls="weights-panel"
                 onClick={() => setPanelOpen(!panelOpen)}>

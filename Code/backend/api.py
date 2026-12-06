@@ -1,30 +1,47 @@
 """FastAPI backend for the Claim Scorer, Workload Board and Cost and Risk Insights dashboards.
 
 Complexity and cost are returned as separate objects and are never combined.
-No accident descriptions or diary notes are stored in the database, so none can be returned.
+No accident descriptions or diary notes are stored in the database. The claim detail endpoint
+alone can show one claim's description (and loss agent), read on request from the local cleaned
+data (data/clean, identifiers already masked); start with show_descriptions=False to turn this off.
+Lists, search, workload and analytics never include descriptions.
+Cost estimates come from the cost model selected in config/models.yaml (models/cost_estimators).
+
+Long work runs in workers (backend/worker.py), not in requests: the recalculation after a weights
+Save, batch estimates and the over-time paths. Those endpoints answer 202 with the job (and a
+Location header); GET /jobs/{id} gives its status and result. One claim's estimate (POST
+/estimate) stays synchronous: it takes well under a second once the models are loaded.
 """
 from __future__ import annotations
 
+import json
 import math
 from enum import Enum
 from pathlib import Path
 from statistics import median
 
+import pandas as pd
 import yaml
 from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Path as PathParam
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, case, func, select, true
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, aliased
 
-from backend import config_store
-from backend.db import OPEN_STATUSES, Claim, Estimate, make_engine
+from backend import config_store, paths
+from backend import jobs as jq
+from backend.db import OPEN_STATUSES, Claim, Estimate, check_schema, make_engine
 from backend.service import ClaimNotFound, ScoringService
+from models import complexity_estimators as cxe
+from models import cost_estimators as ce
 
 ALLOWED_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
 MAX_PAGE_SIZE = 200
 MAX_BATCH = 2000
+MAX_JOB_ID = 2**31 - 1                     # the jobs.id column is an INTEGER
 
 
 # ---------------------------------------------------------------- request models
@@ -67,6 +84,10 @@ class GroupBy(str, Enum):
     injury_year = "injury_year"
 
 
+JobStatus = Enum("JobStatus", {s: s for s in jq.STATUSES}, type=str)
+JobType = Enum("JobType", {t: t for t in jq.JOB_TYPES}, type=str)
+
+
 # ---------------------------------------------------------------- helpers
 def _num(v):
     if v is None:
@@ -100,6 +121,10 @@ def estimate_out(e) -> dict | None:
                 "legal": _num(e.subscore_legal),
             },
             "reasons": [r for r in (e.reason_1, e.reason_2, e.reason_3) if r],
+            "model": getattr(e, "complexity_model", None) or "lookup",
+            "model_version": getattr(e, "complexity_model_version", None),
+            "snapshot_day": getattr(e, "complexity_snapshot_day", None),
+            "details": _details(getattr(e, "complexity_details", None)),
         },
         "cost": {
             "low": _num(e.cost_low),
@@ -107,10 +132,31 @@ def estimate_out(e) -> dict | None:
             "high": _num(e.cost_high),
             "confidence": _num(e.cost_confidence),
             "dollar_year": e.cost_dollar_year,
+            "mean": _num(getattr(e, "cost_mean", None)),
+            "model": getattr(e, "cost_model", None) or "lookup",   # rows from before models were swappable
+            "model_version": getattr(e, "cost_model_version", None),
+            "snapshot_day": getattr(e, "snapshot_day", None),
+            "details": _details(getattr(e, "cost_details", None)),
             "reference_group": e.group_key,
             "reference_level": e.group_level,
         },
     }
+
+
+def _details(raw) -> dict | None:
+    """Extra outputs a cost model stored with an estimate (e.g. the chance of each outcome)."""
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+def accepted(body: dict, job: jq.JobRecord) -> JSONResponse:
+    """202: the work was queued as ``job``."""
+    return JSONResponse(status_code=202, content={**body, "job": job.public()},
+                        headers={"Location": f"/jobs/{job.id}"})
 
 
 def latest_estimate():
@@ -149,7 +195,9 @@ def complexity_expr(L, weights: dict | None):
             + weights["medical_intensity"] * L.subscore_medical_intensity
             + weights["time_loss"] * L.subscore_time_loss
             + weights["legal"] * L.subscore_legal)
-    return func.max(0.0, func.min(100.0, expr))   # scalar min/max in SQLite, matches clip(0, 100)
+    # clip(0, 100). CASE works in every database and stays NULL for a claim with no estimate
+    # (PostgreSQL's GREATEST/LEAST would skip the NULL and give 100).
+    return case((expr < 0.0, 0.0), (expr > 100.0, 100.0), else_=expr)
 
 
 def _load_workload_config(path: Path) -> dict:
@@ -158,17 +206,46 @@ def _load_workload_config(path: Path) -> dict:
 
 
 # ---------------------------------------------------------------- app
-def create_app(db: str | Path | Engine = "data/estimates.db",
+def create_app(db: str | Engine | None = None,
                config_path: str | Path = "config/weights.yaml",
-               workload_config_path: str | Path = "config/workload.yaml") -> FastAPI:
-    engine = db if isinstance(db, Engine) else make_engine(db)
-    svc = ScoringService(engine, config_path)
+               workload_config_path: str | Path = "config/workload.yaml",
+               cost_estimator: ce.CostEstimator | None = None,
+               models_config: str | Path | None = None,
+               clean_dir: str | Path = "data/clean",
+               show_descriptions: bool = True,
+               complexity_estimator: cxe.ComplexityEstimator | None = None,
+               jobs_config: str | Path = jq.DEFAULT_JOBS_CONFIG) -> FastAPI:
+    """``db``: an engine, or a PostgreSQL database name (default POSTGRES_DB) to connect to as
+    the app role. The schema must already be migrated (`python cli.py init-db`). Jobs it queues
+    are run by workers (`python cli.py worker`, or the one `serve` starts)."""
+    engine = db if isinstance(db, Engine) else make_engine(db, role="app")
+    check_schema(engine)
+    svc = ScoringService(engine, config_path, cost_estimator, models_config, clean_dir, complexity_estimator)
+    queue = jq.PostgresJobQueue(engine, jq.JobSettings.load(jobs_config))
     workload_path = Path(workload_config_path)
 
     app = FastAPI(title="Penser Claim Complexity API", version="1B")
     app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=["GET", "POST", "PUT"],
                        allow_headers=["Content-Type"])
     app.state.service = svc
+    app.state.queue = queue
+
+    narrative: dict = {}
+
+    def narrative_for(cn: str) -> dict:
+        """Description and loss agent of one claim, from the local cleaned data (loaded once,
+        only these columns). Empty if the data or the claim is missing."""
+        if "table" not in narrative:
+            path = Path(clean_dir) / "features.parquet"
+            cols = ["ClaimNum", "Accident Description", "Loss Agent"]
+            narrative["table"] = (pd.read_parquet(path, columns=cols).set_index("ClaimNum")
+                                  if path.exists() else None)
+        t = narrative["table"]
+        if t is None or cn not in t.index:
+            return {"description": None, "loss_agent": None}
+        row = t.loc[cn]
+        clean = lambda v: None if v is None or pd.isna(v) or not str(v).strip() else str(v).strip()  # noqa: E731
+        return {"description": clean(row["Accident Description"]), "loss_agent": clean(row["Loss Agent"])}
 
     def fetch_estimates(ids: list[int]) -> list[dict]:
         with engine.connect() as conn:
@@ -192,8 +269,8 @@ def create_app(db: str | Path | Engine = "data/estimates.db",
     ):
         ids, L = latest_estimate()
         conds = []
-        if search:
-            conds.append(Claim.claim_num.contains(search.strip()))
+        if search:   # case-insensitive, as SQLite's LIKE was
+            conds.append(Claim.claim_num.icontains(search.strip()))
         if status:
             conds.append(Claim.status.in_(status))
         for col, val in ((Claim.loss_type, loss_type), (Claim.adjuster, adjuster), (Claim.employer, employer)):
@@ -223,6 +300,7 @@ def create_app(db: str | Path | Engine = "data/estimates.db",
                 "cost_median": _num(e.cost_median) if e else None,
                 "cost_high": _num(e.cost_high) if e else None,
                 "cost_confidence": _num(e.cost_confidence) if e else None,
+                "cost_mean": _num(e.cost_mean) if e else None,
                 "subscores": ({"duration": _num(e.subscore_duration),
                                "medical_intensity": _num(e.subscore_medical_intensity),
                                "time_loss": _num(e.subscore_time_loss),
@@ -262,6 +340,7 @@ def create_app(db: str | Path | Engine = "data/estimates.db",
                 "loss_type": c.loss_type, "loss_cause": c.loss_cause, "loss_nature": c.loss_nature,
                 "injury_date": c.date_of_injury.isoformat() if c.date_of_injury else None,
                 "injury_year": c.injury_year,
+                **(narrative_for(cn) if show_descriptions else {}),
             },
             "historical_costs": {
                 "has_financials": c.has_financials,
@@ -275,28 +354,75 @@ def create_app(db: str | Path | Engine = "data/estimates.db",
             "history": [estimate_out(h) for h in hist[1:]],
         }
 
+    def path_response(cn: str, kind: str, extra: dict):
+        """A stored over-time path, or 202 and the job computing it. Never runs a model."""
+        model = paths.models(svc)[kind]
+        head = {"claim_number": cn, "model": model.name, "model_version": model.version, **extra}
+        data = svc.data_for(model)
+        if not paths.supports_path(model, kind) or cn not in data.features.index:
+            return {**head, "supported": False, "as_of_date": data.as_of.date().isoformat(), "rows": [],
+                    **({"actual": None} if kind == paths.COMPLEXITY else {})}
+        with engine.begin() as conn:
+            row = paths.load(conn, svc, cn, kind)
+            if row is None:
+                job = queue.enqueue(jq.CLAIM_PATHS, {"claim_numbers": [cn]}, priority=jq.PRIORITY_INTERACTIVE,
+                                    dedupe_key=paths.dedupe_key(cn), conn=conn)
+        if row is None:
+            return accepted(head, job)
+        body = {**head, "supported": row.supported, "as_of_date": paths.as_of_text(row.as_of_date),
+                "rows": row.rows}
+        if kind == paths.COMPLEXITY:             # scored with the saved weights, as the model scores
+            body.update(rows=paths.complexity_rows(row.rows, svc.cfg["weights"]), actual=row.actual)
+        return body
+
+    @app.get("/claims/{claim_number}/cost-path")
+    def cost_path(claim_number: str):
+        """The cost estimate at each snapshot day the claim has reached, as known on that day,
+        from storage. 202 with a job while it is being computed. supported=false (and no rows)
+        for models whose estimate does not change over a claim's life."""
+        cn = normalise_claim_number(claim_number)
+        with engine.connect() as conn:
+            c = conn.execute(select(Claim).where(Claim.claim_num == cn)).first()
+        if c is None:
+            raise HTTPException(404, detail=f"claim not found: {cn}")
+        final = _num(c.total_incurred) if c.is_closed and c.has_financials else None
+        return path_response(cn, paths.COST, {"final_cost": final})
+
+    @app.get("/claims/{claim_number}/complexity-path")
+    def complexity_path(claim_number: str):
+        """The complexity estimate at each snapshot day the claim has reached, as known on that day,
+        from storage and scored with the saved weights; for closed claims, which factors actually
+        happened. 202 with a job while it is being computed. supported=false for models whose
+        estimate does not change over time."""
+        cn = normalise_claim_number(claim_number)
+        with engine.connect() as conn:
+            if conn.execute(select(Claim.claim_num).where(Claim.claim_num == cn)).first() is None:
+                raise HTTPException(404, detail=f"claim not found: {cn}")
+        return path_response(cn, paths.COMPLEXITY, {})
+
     # ------------------------------------------------------------ estimates
     @app.post("/estimate", status_code=201)
     def create_estimate(req: EstimateRequest):
+        """One claim, synchronously. Its over-time paths are queued if missing."""
         cn = normalise_claim_number(req.claim_number)
         try:
-            ids = svc.estimate([cn])
+            with engine.begin() as conn:
+                ids = svc.estimate([cn], conn)
+                paths.queue_missing(queue, conn, svc, [cn], priority=jq.PRIORITY_NORMAL)
         except ClaimNotFound:
             raise HTTPException(404, detail=f"claim not found: {cn}")
         return fetch_estimates(ids)[0]
 
     @app.post("/estimate/batch")
     def create_estimates(req: BatchRequest):
-        seen, wanted = set(), []
-        for raw in req.claim_numbers:
-            cn = normalise_claim_number(raw)
-            if cn not in seen:
-                seen.add(cn)
-                wanted.append(cn)
-        known = [c for c in wanted if c in svc.features.index]
+        """Queued as a job (202). Claims that are not in the database are listed in ``errors`` at
+        once; the job's result has the estimates. 200 with nothing created if no claim is known."""
+        wanted = list(dict.fromkeys(normalise_claim_number(raw) for raw in req.claim_numbers))
         errors = [{"claim_number": c, "error": "claim not found"} for c in wanted if c not in svc.features.index]
-        results = fetch_estimates(svc.estimate(known)) if known else []
-        return {"results": results, "errors": errors, "created": len(results)}
+        if len(errors) == len(wanted):
+            return {"results": [], "errors": errors, "created": 0}
+        job = queue.enqueue(jq.ESTIMATE_BATCH, {"claim_numbers": wanted})
+        return accepted({"errors": errors}, job)
 
     # ------------------------------------------------------------ workload
     @app.get("/workload")
@@ -354,6 +480,8 @@ def create_app(db: str | Path | Engine = "data/estimates.db",
                 func.count(L.id).label("claims_with_estimates"),
                 func.avg(complexity_expr(L, pw)).label("average_complexity"),
                 func.sum(L.cost_median).label("total_predicted_median_cost"),
+                func.sum(L.cost_mean).label("total_predicted_mean_cost"),
+                func.count(L.cost_mean).label("claims_with_predicted_mean"),
                 func.sum(case((fin, 1), else_=0)).label("claims_with_financials"),
                 func.sum(case((fin, Claim.total_incurred), else_=None)).label("total_incurred_to_date"),
                 func.sum(case((closed_fin, 1), else_=0)).label("closed_claims_with_final_cost"),
@@ -369,6 +497,8 @@ def create_app(db: str | Path | Engine = "data/estimates.db",
             "claims_with_estimates": r["claims_with_estimates"],
             "average_complexity": None if r["average_complexity"] is None else round(r["average_complexity"], 2),
             "total_predicted_median_cost": _num(r["total_predicted_median_cost"]),
+            "total_predicted_mean_cost": _num(r["total_predicted_mean_cost"]),
+            "claims_with_predicted_mean": r["claims_with_predicted_mean"],
             "claims_with_financials": r["claims_with_financials"],
             "total_incurred_to_date": _num(r["total_incurred_to_date"]),
             "closed_claims_with_final_cost": r["closed_claims_with_final_cost"],
@@ -381,9 +511,24 @@ def create_app(db: str | Path | Engine = "data/estimates.db",
                 "total_incurred_to_date": "paid plus outstanding reserves, all claims with financial records",
                 "total_final_cost": "total incurred on closed claims with financial records",
                 "total_predicted_median_cost": "sum of latest predicted median cost",
+                "total_predicted_mean_cost": "sum of latest predicted average (expected) cost, "
+                                             "for claims whose cost model gives one",
             },
             "groups": groups,
         }
+
+    # ------------------------------------------------------------ cost model
+    @app.get("/cost-model")
+    def cost_model():
+        """Which cost model is in use and how it was validated (summary numbers only)."""
+        return {**svc.cost.info(), "as_of_date": svc.claim_data.as_of.date().isoformat(),
+                "needs_training": svc.cost.needs_training}
+
+    @app.get("/complexity-model")
+    def complexity_model():
+        """Which complexity model is in use, what its sub-scores mean, and how it was validated."""
+        return {**svc.complexity.info(), "needs_training": svc.complexity.needs_training,
+                "as_of_date": svc.data_for(svc.complexity).as_of.date().isoformat()}
 
     # ------------------------------------------------------------ weights
     @app.get("/weights")
@@ -392,10 +537,42 @@ def create_app(db: str | Path | Engine = "data/estimates.db",
 
     @app.put("/weights")
     def put_weights(req: WeightsUpdate):
+        """Records the confirmed change at once, then queues the recalculation of every open and
+        reopened claim (202 with the job). A newer Save replaces a recalculation still queued."""
         changes = req.model_dump(exclude_none=True)
         try:
-            return svc.update_config(changes)
+            raw, job = svc.save_config(changes, queue)
         except config_store.ConfigError as e:
             raise HTTPException(422, detail=str(e))
+        return accepted({"settings": config_store.public_view(raw)}, job)
+
+    # ------------------------------------------------------------ jobs
+    @app.get("/jobs")
+    def list_jobs(limit: int = Query(50, ge=1, le=MAX_PAGE_SIZE), status: JobStatus | None = None,
+                  type: JobType | None = None):  # noqa: A002  (the query parameter's name)
+        """Most recent first."""
+        found = queue.list(limit, status.value if status else None, type.value if type else None)
+        return {"items": [j.public() for j in found]}
+
+    @app.get("/jobs/{job_id}")
+    def get_job(job_id: int = PathParam(ge=1, le=MAX_JOB_ID)):
+        """A job's status and result. A finished batch also lists its estimates."""
+        job = queue.get(job_id)
+        if job is None:
+            raise HTTPException(404, detail=f"job not found: {job_id}")
+        out = job.public()
+        if job.job_type == jq.ESTIMATE_BATCH and job.status == jq.SUCCEEDED:
+            out["results"] = fetch_estimates(list((job.result or {}).get("estimate_ids") or []))
+        return out
+
+    @app.post("/jobs/{job_id}/cancel")
+    def cancel_job(job_id: int = PathParam(ge=1, le=MAX_JOB_ID)):
+        """Cancel a queued job (409 once it is running or finished)."""
+        try:
+            return queue.cancel(job_id).public()
+        except jq.JobNotFound:
+            raise HTTPException(404, detail=f"job not found: {job_id}")
+        except jq.NotCancellable as e:
+            raise HTTPException(409, detail=str(e))
 
     return app

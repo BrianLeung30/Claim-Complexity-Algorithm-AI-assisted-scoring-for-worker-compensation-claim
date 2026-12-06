@@ -11,6 +11,7 @@ import {
   recentYearRange, totals, type YearGroup,
 } from "../lib/analytics";
 import { RECENT_INJURY_YEARS } from "../lib/config";
+import { isLookup, modelLabel, useCostModel } from "../lib/costModel";
 import { formatCurrency, formatFraction, MISSING } from "../lib/format";
 import { useSettings } from "../lib/settingsContext";
 import { useApi } from "../lib/useApi";
@@ -80,6 +81,7 @@ const span = (gs: YearGroup[]) => (gs.length ? `${gs[0]!.group}–${gs[gs.length
 
 export default function InsightsPage() {
   const { previewWeights, dataVersion, saved } = useSettings();
+  const costModel = useCostModel();
   const preview = useDebounced(previewWeights, 250);
   const pk = `${previewQuery(preview)}#${dataVersion}`;
   const [groupBy, setGroupBy] = useState<GroupBy>("employer");
@@ -153,8 +155,14 @@ export default function InsightsPage() {
           <MetricCard label="Average complexity" testId="i-complexity" value={t.averageComplexity === null ? MISSING : t.averageComplexity.toFixed(1)}
             detail={data.preview_weights ? "Preview weights · 0–100" : "Baseline score · 0–100"} />
           <MetricCard label={SERIES.predicted} testId="i-predicted" value={formatCompactCurrency(t.predictedMedian)}
-            exact={formatCurrency(t.predictedMedian)} detail={<>{formatCurrency(t.predictedMedian)} · baseline estimates</>}
+            exact={formatCurrency(t.predictedMedian)}
+            detail={<>{formatCurrency(t.predictedMedian)} · {isLookup(costModel) ? "baseline estimates" : `${modelLabel(costModel?.name)} estimates`}</>}
             info={DEFINITIONS.predicted} />
+          {t.predictedMean !== null && (
+            <MetricCard label="Expected cost (sum)" testId="i-expected" value={formatCompactCurrency(t.predictedMean)}
+              exact={formatCurrency(t.predictedMean)} detail={<>{formatCurrency(t.predictedMean)} · sum of average predictions</>}
+              info="Sum of each claim's average (expected) cost. Unlike summed medians, this is the right total for reserves. Closed claims use out-of-sample predictions made as at intake." />
+          )}
           <MetricCard label={SERIES.incurred} testId="i-incurred" value={formatCompactCurrency(t.incurredToDate)}
             exact={formatCurrency(t.incurredToDate)} detail={`Recorded, incl. reserves · ${n(t.claimsWithFinancials)} of ${n(t.claims)} claims`}
             info={DEFINITIONS.incurred} />

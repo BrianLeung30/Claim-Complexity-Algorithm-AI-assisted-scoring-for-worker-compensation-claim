@@ -1,0 +1,46 @@
+# Which models the backend uses. Each setting has value, source and approved_by.
+# Changing cost_model: run `python cli.py train-cost-model` (if the model needs training),
+# then `python cli.py init-db --fresh` or POST /estimate to get estimates from it.
+version: 1
+cost_model:
+  value: payout_mixture
+  source: expected-payout experiments, best model feat_text_lean (Documentation/expected_payout_model.md)
+  approved_by: pending Penser
+  note: "lookup = original lookup tables (models/baseline.py); payout_mixture = trained
+    three-part LightGBM model (models/cost_estimators/payout_mixture.py)."
+complexity_model:
+  value: risk_factors
+  source: complexity model (models/complexity-model/RESULTS.md)
+  approved_by: pending Penser
+  note: "lookup = original lookup-table sub-scores (models/baseline.py); risk_factors = trained
+    chance of time loss, heavy medical, long duration and escalation. Train with
+    `python cli.py train-complexity-model`."
+complexity_artifacts_dir:
+  value: data/models/complexity
+  source: project layout (gitignored, local only)
+  approved_by: n/a
+artifacts_dir:
+  value: data/models/cost
+  source: project layout (gitignored, local only)
+  approved_by: n/a
+# A newly trained model replaces the current one only if, on the held-out injury year, every
+# snapshot day with at least min_claims_per_day claims passes all of these checks.
+promotion:
+  min_claims_per_day: 100
+  min_share_inside_range: 0.65
+  max_share_inside_range: 0.95
+  min_bias_ratio: 0.6
+  max_bias_ratio: 1.6
+  max_miss_median: 3.0
+  source: placeholder sanity checks (current model passes with margin)
+  approved_by: pending Penser
+# A new complexity model replaces the current one only if, on the held-out injury year, every
+# factor and day with enough claims (and positives) ranks claims usefully and is roughly calibrated.
+complexity_promotion:
+  min_claims: 100
+  min_positives: 20
+  min_auc: 0.6
+  min_calibration: 0.5
+  max_calibration: 2.0
+  source: placeholder sanity checks (current model passes with margin)
+  approved_by: pending Penser

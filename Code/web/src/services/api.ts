@@ -1,6 +1,9 @@
 // Thin client for the local FastAPI backend. No other network requests are made.
 import type {
-  AnalyticsResponse, ClaimDetail, ClaimListItem, ClaimListResponse, ClaimQuery, FilterOptions, GroupBy,
+  AnalyticsResponse, ClaimDetail, ClaimListItem, ClaimListResponse, ClaimQuery, ComplexityModelInfo, ComplexityPath,
+  CostModelInfo, CostPath,
+  FilterOptions,
+  GroupBy, Job, PathPending,
   Weights, WeightsResponse, WeightsUpdate, WeightsUpdateResponse, WorkloadResponse,
 } from "../types/api";
 
@@ -94,9 +97,18 @@ export const api = {
     request<ClaimListResponse>(`/claims?${claimsQueryString(q)}`, signal),
   getClaim: (claimNumber: string, signal?: AbortSignal) =>
     request<ClaimDetail>(`/claims/${encodeURIComponent(claimNumber)}`, signal),
+  /** The stored path, or (202) the job calculating it. */
+  getComplexityPath: (claimNumber: string, signal?: AbortSignal) =>
+    request<ComplexityPath | PathPending>(`/claims/${encodeURIComponent(claimNumber)}/complexity-path`, signal),
+  getCostPath: (claimNumber: string, signal?: AbortSignal) =>
+    request<CostPath | PathPending>(`/claims/${encodeURIComponent(claimNumber)}/cost-path`, signal),
+  getJob: (id: number, signal?: AbortSignal) => request<Job>(`/jobs/${id}`, signal),
   getFilters: (signal?: AbortSignal) => request<FilterOptions>("/filters", signal),
   getWeights: (signal?: AbortSignal) => request<WeightsResponse>("/weights", signal),
-  /** The only write the frontend makes. Called only after explicit confirmation. */
+  getCostModel: (signal?: AbortSignal) => request<CostModelInfo>("/cost-model", signal),
+  getComplexityModel: (signal?: AbortSignal) => request<ComplexityModelInfo>("/complexity-model", signal),
+  /** The only write the frontend makes. Called only after explicit confirmation. The recalculation
+   *  it starts runs as a job (getJob). */
   putWeights: (body: WeightsUpdate) =>
     request<WeightsUpdateResponse>("/weights", undefined, {
       method: "PUT", body: JSON.stringify(body), headers: { "Content-Type": "application/json" },

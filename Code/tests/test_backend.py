@@ -1,28 +1,40 @@
-"""Backend tests on synthetic data only. Each test gets its own temp DB and config copy."""
+"""Backend tests on synthetic data only. Each test gets a freshly migrated PostgreSQL test
+database (tests/conftest.py) and its own config copy. The app connects as the app role; the
+tests load and inspect data as the owner role."""
 import json
 import shutil
 
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select, text
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 
 from backend import db
 from backend.api import create_app
 from models import baseline
-from tests.conftest import ROOT
+from models import complexity_estimators as cxe
+from models import cost_estimators as ce
+from models.complexity_estimators.lookup import LookupComplexityEstimator
+from models.cost_estimators.lookup import LookupCostEstimator
+from tests.conftest import ROOT, run_jobs
 
 
 @pytest.fixture
-def env(tmp_path, feats):
+def env(tmp_path, feats, pg):
     for name in ("weights.yaml", "workload.yaml"):
         shutil.copy(ROOT / "config" / name, tmp_path / name)
     cfg = baseline.load_config(tmp_path / "weights.yaml")
     est = baseline.score(feats, baseline.build_tables(feats, cfg), cfg)
-    engine = db.make_engine(tmp_path / "estimates.db")
+    est = ce.apply_cost(est, LookupCostEstimator().predict(ce.ClaimData(feats), list(feats["ClaimNum"]), cfg))
+    est = cxe.apply_complexity(est, LookupComplexityEstimator().predict(ce.ClaimData(feats), list(feats["ClaimNum"]), cfg))
+    engine = pg.owner
     result = db.init_db(engine, feats, est, cfg["version"])
-    app = create_app(engine, tmp_path / "weights.yaml", tmp_path / "workload.yaml")
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    feats.to_parquet(clean / "features.parquet", index=False)  # synthetic, never data/clean
+    app = create_app(pg.app, tmp_path / "weights.yaml", tmp_path / "workload.yaml",
+                     cost_estimator=LookupCostEstimator(), complexity_estimator=LookupComplexityEstimator(), clean_dir=clean)
     return {"client": TestClient(app), "engine": engine, "feats": feats, "est": est,
             "init": result, "tmp": tmp_path}
 
@@ -51,7 +63,7 @@ def test_database_initialises(env):
     assert env["init"]["estimates_imported"] == len(feats)
     with env["engine"].connect() as c:
         nums = [r[0] for r in c.execute(select(db.Claim.claim_num))]
-        cols = {r[1] for r in c.execute(text("PRAGMA table_info(claims)"))}
+        cols = {col["name"] for col in inspect(c).get_columns("claims")}
     assert sorted(nums) == sorted(feats["ClaimNum"])                # one row per claim, zeros kept
     assert all(n.split()[-1].startswith("0") for n in nums if n.endswith(("00001", "00010")))
     assert not {c for c in cols if "description" in c or "claimant" in c or "birth" in c}
@@ -146,7 +158,8 @@ def test_sorting_and_filtering(env):
 def test_claim_detail_has_separate_estimates(env):
     cn = env["feats"]["ClaimNum"].iloc[0]
     d = env["client"].get(f"/claims/{cn}").json()
-    assert set(d["complexity"]) == {"score", "subscores", "reasons"}
+    assert {"score", "subscores", "reasons"} <= set(d["complexity"])
+    assert d["complexity"]["model"] == "lookup" and "low" not in d["complexity"]
     assert set(d["complexity"]["subscores"]) == {"duration", "medical_intensity", "time_loss", "legal"}
     assert len(d["complexity"]["reasons"]) == 3
     assert {"low", "median", "high", "confidence"} <= set(d["cost"])
@@ -157,8 +170,11 @@ def test_claim_detail_has_separate_estimates(env):
 
 
 def test_scores_bounded_and_ranges_ordered(env):
-    env["client"].post("/estimate/batch", json={"claim_numbers": list(env["feats"]["ClaimNum"][:50])})
+    r = env["client"].post("/estimate/batch", json={"claim_numbers": list(env["feats"]["ClaimNum"][:50])})
+    assert r.status_code == 202                                       # queued; a worker writes the estimates
+    run_jobs(env["client"].app)
     e = all_estimates(env["engine"])
+    assert len(e) == len(env["feats"]) + 50
     for col in ["complexity_score", "subscore_duration", "subscore_medical_intensity",
                 "subscore_time_loss", "subscore_legal", "cost_confidence"]:
         assert e[col].between(0, 100).all(), col
@@ -208,10 +224,14 @@ def test_weight_change_changes_complexity_not_cost(env):
     c, engine = env["client"], env["engine"]
     before = all_estimates(engine)
     r = c.put("/weights", json={"duration": 0.7, "medical_intensity": 0.1, "time_loss": 0.1, "legal": 0.1})
-    assert r.status_code == 200, r.text
+    assert r.status_code == 202, r.text                                # recorded; recalculation queued
     body = r.json()
     n_open = int(env["feats"]["Status"].isin(db.OPEN_STATUSES).sum())
-    assert body["claims_recalculated"] == n_open
+    assert len(all_estimates(engine)) == len(before)                   # nothing written in the request
+    run_jobs(c.app)
+    job = c.get(f"/jobs/{body['job']['id']}").json()
+    assert job["status"] == "succeeded"
+    assert job["result"]["claims_recalculated"] == n_open
     s = body["settings"]
     assert s["version"] == 2
     assert s["complexity_weights"]["duration"]["value"] == pytest.approx(0.7)
@@ -240,9 +260,10 @@ def test_inflation_updates_cost(env):
     c, engine = env["client"], env["engine"]
     before = all_estimates(engine).set_index("claim_num")
     r = c.put("/weights", json={"annual_inflation_rate": 0.05})
-    assert r.status_code == 200, r.text
+    assert r.status_code == 202, r.text
     assert r.json()["settings"]["annual_inflation_rate"]["value"] == 0.05
     assert r.json()["settings"]["annual_inflation_rate"]["approved_by"] == "pending Penser"
+    run_jobs(c.app)
     new = all_estimates(engine)
     new = new[new["weights_version"] == 2].set_index("claim_num")
     old = before.loc[new.index]
@@ -288,21 +309,28 @@ def test_missing_claims(env):
     assert c.post("/estimate", json={"claim_number": "ClaimNum 99999"}).status_code == 404
     good = env["feats"]["ClaimNum"].iloc[0]
     before = count(env["engine"])
-    r = c.post("/estimate/batch", json={"claim_numbers": [good, "ClaimNum 99999", good]}).json()
-    assert [x["claim_number"] for x in r["results"]] == [good]
-    assert r["errors"] == [{"claim_number": "ClaimNum 99999", "error": "claim not found"}]
+    r = c.post("/estimate/batch", json={"claim_numbers": [good, "ClaimNum 99999", good]})
+    assert r.status_code == 202 and r.headers["location"] == f"/jobs/{r.json()['job']['id']}"
+    assert r.json()["errors"] == [{"claim_number": "ClaimNum 99999", "error": "claim not found"}]
+    run_jobs(c.app)
+    j = c.get(f"/jobs/{r.json()['job']['id']}").json()
+    assert [x["claim_number"] for x in j["results"]] == [good]
+    assert j["result"]["errors"] == [{"claim_number": "ClaimNum 99999", "error": "claim not found"}]
     assert count(env["engine"]) == before + 1
 
 
 # 18
-def test_no_descriptions_in_responses(env):
+def test_no_descriptions_outside_claim_detail(env):
     c, feats = env["client"], env["feats"]
     cn = feats["ClaimNum"].iloc[0]
+    batch = c.post("/estimate/batch", json={"claim_numbers": [cn]})
+    run_jobs(c.app)
     bodies = [
         c.get("/claims", params={"page_size": 200}).text,
-        c.get(f"/claims/{cn}").text,
         c.post("/estimate", json={"claim_number": cn}).text,
-        c.post("/estimate/batch", json={"claim_numbers": [cn]}).text,
+        batch.text,
+        c.get(f"/jobs/{batch.json()['job']['id']}").text,
+        c.get("/jobs").text,
         c.get("/workload").text,
         c.get("/analytics").text,
         c.get("/weights").text,
@@ -328,7 +356,8 @@ def test_workload_preview_matches_saved_result_and_writes_nothing(env):
     assert count(engine) == n_before                                   # no estimate rows
     assert (env["tmp"] / "weights.yaml").read_text() == yaml_before   # no config change
     assert c.get("/workload").json()["preview_weights"] is None
-    assert c.put("/weights", json=NEW_W).status_code == 200
+    assert c.put("/weights", json=NEW_W).status_code == 202
+    run_jobs(c.app)
     saved = c.get("/workload").json()
     key = lambda r: r["adjuster"] or ""
     for p, s in zip(sorted(preview["adjusters"], key=key), sorted(saved["adjusters"], key=key)):
@@ -395,3 +424,40 @@ def test_filter_options(env):
     assert f["claims_without_adjuster"] == int(feats["Adjuster"].isna().sum())
     assert all(a.startswith("Adjuster 0") for a in f["adjusters"])        # zeros kept
     assert set(f) == {"statuses", "loss_types", "adjusters", "employers", "claims_without_adjuster"}
+
+
+def test_claim_detail_shows_its_own_description(env):
+    c, feats = env["client"], env["feats"]
+    row = feats[feats["Accident Description"].notna()].iloc[0]
+    other = feats[feats["Accident Description"].notna() & (feats["Accident Description"] != row["Accident Description"])]
+    d = c.get(f"/claims/{row['ClaimNum']}").json()["claim"]
+    assert d["description"] == row["Accident Description"].strip()
+    assert d["loss_agent"] == (row["Loss Agent"].strip() if isinstance(row["Loss Agent"], str) else None)
+    body = c.get(f"/claims/{row['ClaimNum']}").text
+    assert not any(t in body for t in other["Accident Description"].drop_duplicates())  # only this claim's
+
+
+def test_descriptions_can_be_turned_off(env, tmp_path):
+    app = create_app(env["engine"], env["tmp"] / "weights.yaml", env["tmp"] / "workload.yaml",
+                     cost_estimator=LookupCostEstimator(), complexity_estimator=LookupComplexityEstimator(), clean_dir=env["tmp"] / "clean", show_descriptions=False)
+    d = TestClient(app).get(f"/claims/{env['feats']['ClaimNum'].iloc[0]}").json()["claim"]
+    assert "description" not in d and "loss_agent" not in d
+
+
+def test_missing_cleaned_data_gives_no_description(env, tmp_path):
+    app = create_app(env["engine"], env["tmp"] / "weights.yaml", env["tmp"] / "workload.yaml",
+                     cost_estimator=LookupCostEstimator(), complexity_estimator=LookupComplexityEstimator(), clean_dir=tmp_path / "nowhere")
+    d = TestClient(app).get(f"/claims/{env['feats']['ClaimNum'].iloc[0]}").json()["claim"]
+    assert d["description"] is None and d["loss_agent"] is None
+
+
+def test_cost_path_unsupported_for_lookup(env):
+    cn = env["feats"]["ClaimNum"].iloc[0]
+    p = env["client"].get(f"/claims/{cn}/cost-path").json()
+    assert p["supported"] is False and p["rows"] == [] and p["model"] == "lookup"
+
+
+def test_complexity_path_unsupported_for_lookup(env):
+    cn = env["feats"]["ClaimNum"].iloc[0]
+    p = env["client"].get(f"/claims/{cn}/complexity-path").json()
+    assert p["supported"] is False and p["rows"] == [] and p["model"] == "lookup"

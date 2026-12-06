@@ -7,3 +7,6 @@ fastapi==0.162.0
 uvicorn==0.54.0
 SQLAlchemy==2.1.6
 httpx==0.28.1
+alembic==1.20.1
+psycopg[binary]==3.3.9
+python-dotenv==1.2.4

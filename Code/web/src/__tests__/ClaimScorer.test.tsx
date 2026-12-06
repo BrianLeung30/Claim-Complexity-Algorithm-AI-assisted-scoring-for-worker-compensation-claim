@@ -25,12 +25,11 @@ describe("Claim Scorer", () => {
     expect(first.getByRole("link", { name: "ClaimNum 00042" })).toHaveAttribute("href", "#/claims/ClaimNum%2000042");
     expect(first.getByText("38")).toHaveAttribute("data-band", "low");
     expect(first.getByText("$1,000 – $12,000")).toBeInTheDocument();
-    expect(first.getByText("43%")).toBeInTheDocument();
     expect(screen.getByText("Baseline · Early Data")).toBeInTheDocument();
     // bands share the workload board's high threshold and are labelled as preliminary
     expect(screen.getByText("Complexity bands (preliminary, pending Penser approval): Low <40 · Medium 40–74 · High ≥75")).toBeInTheDocument();
-    expect(within(table).getByRole("columnheader", { name: "Baseline confidence" }))
-      .toHaveAttribute("title", expect.stringMatching(/not a validated probability/));
+    expect(within(table).queryByRole("columnheader", { name: /confidence/i })).not.toBeInTheDocument();
+    expect(within(table).queryByText("43%")).not.toBeInTheDocument();
     // default: highest complexity first, server-side
     const q = claimCalls(calls)[0]!.searchParams;
     expect(q.get("sort_by")).toBe("complexity");
@@ -46,7 +45,7 @@ describe("Claim Scorer", () => {
     const row = within((await screen.findAllByRole("row"))[1]!);
     expect(row.queryByText("$0")).not.toBeInTheDocument();
     expect(row.queryByText("0%")).not.toBeInTheDocument();
-    expect(row.getAllByText("—").length).toBeGreaterThanOrEqual(4);
+    expect(row.getAllByText("—").length).toBeGreaterThanOrEqual(3);   // adjuster, complexity, cost range
   });
 
   it("sends search and filters to the backend and resets to page 1", async () => {

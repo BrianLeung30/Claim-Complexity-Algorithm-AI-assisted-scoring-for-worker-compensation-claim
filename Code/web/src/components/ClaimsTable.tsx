@@ -1,5 +1,5 @@
 import { Table, TableBody, TableCell, TableHead, TableHeaderCell, TableRow } from "./tremor";
-import { formatCostRange, formatDate, formatPercent, orMissing } from "../lib/format";
+import { formatCostRange, formatCurrency, formatDate, orMissing } from "../lib/format";
 import { hrefFor } from "../lib/router";
 import type { ClaimListItem, SortBy, SortOrder } from "../types/api";
 import { StatusBadge } from "./Badges";
@@ -32,6 +32,7 @@ function SortHeader({ label, column, sortBy, order, onSort, align = "left" }: {
 
 export function ClaimsTable({ items, sortBy, order, onSort }: Props) {
   const sort = { sortBy, order, onSort };
+  const showMean = items.some((c) => c.cost_mean !== null && c.cost_mean !== undefined);
   return (
     <div className="overflow-x-auto">
       <Table className="min-w-[960px]">
@@ -45,9 +46,11 @@ export function ClaimsTable({ items, sortBy, order, onSort }: Props) {
             <SortHeader label="Injury date" column="injury_date" {...sort} />
             <SortHeader label="Complexity" column="complexity" {...sort} />
             <SortHeader label="Est. cost range" column="cost" {...sort} />
-            <TableHeaderCell className="text-right" title="Baseline heuristic from reference-group size and spread; not a validated probability">
-              Baseline confidence
-            </TableHeaderCell>
+            {showMean && (
+              <TableHeaderCell className="text-right" title="Average (expected) cost; higher than the median because a few claims cost far more">
+                Average
+              </TableHeaderCell>
+            )}
           </TableRow>
         </TableHead>
         <TableBody>
@@ -65,7 +68,7 @@ export function ClaimsTable({ items, sortBy, order, onSort }: Props) {
               <TableCell className="tabular-nums text-charcoal">{formatDate(c.injury_date)}</TableCell>
               <TableCell><ComplexityCell saved={c.complexity_score} subscores={c.subscores} /></TableCell>
               <TableCell className="tabular-nums text-charcoal">{formatCostRange(c.cost_low, c.cost_high)}</TableCell>
-              <TableCell className="text-right tabular-nums text-charcoal">{formatPercent(c.cost_confidence)}</TableCell>
+              {showMean && <TableCell className="text-right tabular-nums text-charcoal">{formatCurrency(c.cost_mean ?? null)}</TableCell>}
             </TableRow>
           ))}
         </TableBody>

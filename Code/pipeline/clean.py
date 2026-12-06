@@ -30,8 +30,8 @@ MONEY_COLS = PAID_COLS + RESERVE_COLS + ["Period Paid", "Total Outstanding Reser
 DATE_COLS = ["Date Of Injury", "Entry Date", "FROI Received Date", "Status Date", "Hire Date", "Closure Date"]
 
 # Unused columns: near-empty or uninformative (see CLAUDE.md / README).
-# Date of Loss always equals Date Of Injury.
-DROP_COLS = ["Body Part", "Claim Type", "Date Reported", "Date of Loss"]
+# Date of Loss always equals Date Of Injury. Claim Type is kept.
+DROP_COLS = ["Body Part", "Date Reported", "Date of Loss"]
 
 CLOSED_STATUSES = {"Closed", "Re-Open/Closed"}
 

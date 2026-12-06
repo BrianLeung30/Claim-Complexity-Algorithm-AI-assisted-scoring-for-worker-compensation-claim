@@ -86,6 +86,8 @@ describe("Application shell and settings summary", () => {
     expect(screen.getByText(/Version 3/)).toBeInTheDocument();
     // 2B: the editor is on this page (four weight sliders + inflation); loading never writes
     expect(screen.getAllByRole("slider")).toHaveLength(5);
-    expect(calls.every((u) => u.pathname === "/weights" && u.method === "GET")).toBe(true);
+    // read-only: only settings and model info are fetched
+    expect(calls.every((u) => ["/weights", "/cost-model", "/complexity-model"].includes(u.pathname) && u.method === "GET"))
+      .toBe(true);
   });
 });

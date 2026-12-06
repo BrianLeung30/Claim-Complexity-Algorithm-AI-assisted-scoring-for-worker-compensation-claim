@@ -1,0 +1,104 @@
+# Continuous integration: backend tests against PostgreSQL, and the frontend checks.
+# Synthetic test data and throwaway credentials for the CI service container only; no secrets.
+# Actions are pinned to full commit SHAs (version in the comment).
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend (Python 3.12, PostgreSQL 17)
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17.12          # keep in step with docker-compose.yml
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-throwaway-superuser
+          POSTGRES_DB: claims
+          POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d claims"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      # the settings backend/settings.py reads (instead of a .env file); throwaway values
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: claims
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ci-throwaway-superuser
+      DB_OWNER_USER: claims_owner
+      DB_OWNER_PASSWORD: ci-throwaway-owner
+      DB_APP_USER: claims_app
+      DB_APP_PASSWORD: ci-throwaway-app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            models/expected-payout-model/requirements.txt
+
+      - name: Install Python packages (CPU build of PyTorch, as scripts/setup.ps1 does)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "torch==2.15.0" --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements.txt -r models/expected-payout-model/requirements.txt
+
+      - name: Install the PostgreSQL 17 client (pg_dump, for the init-db --fresh tests)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-client-17
+          echo "PG_DUMP=/usr/lib/postgresql/17/bin/pg_dump" >> "$GITHUB_ENV"
+
+      - name: Create the database roles (same script as docker-compose.yml runs)
+        run: |
+          docker exec -i \
+            -e DB_OWNER_USER="$DB_OWNER_USER" -e DB_OWNER_PASSWORD="$DB_OWNER_PASSWORD" \
+            -e DB_APP_USER="$DB_APP_USER" -e DB_APP_PASSWORD="$DB_APP_PASSWORD" \
+            "${{ job.services.postgres.id }}" bash < docker/postgres/initdb/10-create-roles.sh
+
+      - name: Run migrations
+        run: python -m alembic upgrade head
+
+      - name: Run tests
+        run: python -m pytest
+
+  frontend:
+    name: Frontend (Node 20.19)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20.19"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build

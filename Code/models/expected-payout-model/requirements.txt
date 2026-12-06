@@ -1,0 +1,12 @@
+# Extra dependencies for the expected-payout model, on top of the repo's requirements.txt.
+# Kept separate because torch is large and the main pipeline doesn't need it.
+#
+# Laptop / CPU only (smaller wheel):
+#   pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r models/expected-payout-model/requirements.txt
+# Cloud GPU: install the CUDA build of the same torch version first, then this file.
+torch==2.15.0
+transformers==5.23.0
+peft==0.21.3  # only for --lora
+lightgbm==4.7.0  # experiments.py tree models
+catboost==1.2.10  # experiments.py, catboost experiment only

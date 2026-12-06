@@ -1,9 +1,28 @@
 // Synthetic fixtures only. Shapes match backend/api.py; values are invented.
 import { vi } from "vitest";
 import type {
-  AnalyticsGroup, AnalyticsResponse, ClaimDetail, ClaimListItem, ClaimListResponse, EstimateRecord, FilterOptions,
-  WeightsResponse, WorkloadResponse, WorkloadRow,
+  AnalyticsGroup, AnalyticsResponse, ClaimDetail, ClaimListItem, ClaimListResponse, CostModelInfo, EstimateRecord, FilterOptions,
+  Job, WeightsResponse, WorkloadResponse, WorkloadRow,
 } from "../types/api";
+
+/** A backend job (GET /jobs/{id}), queued unless overridden. */
+export function job(overrides: Partial<Job> = {}): Job {
+  return {
+    id: 7, type: "recalculate", status: "queued", attempts: 0, max_attempts: 3, claims: null,
+    created_at: "2026-11-02T09:30:00Z", started_at: null, finished_at: null, retry_at: null, error: null,
+    replaced_by: null, weights_version: null, models: { cost: null, complexity: null }, result: null,
+    ...overrides,
+  };
+}
+
+/** A sequence of job states served one per poll of GET /jobs/{id}; the last one repeats. */
+export function jobSequence(id: number, type: Job["type"], states: Partial<Job>[]) {
+  let polls = 0;
+  return {
+    get polls() { return polls; },
+    next: (): Job => job({ id, type, ...states[Math.min(polls++, states.length - 1)] }),
+  };
+}
 
 export function listItem(n: number, overrides: Partial<ClaimListItem> = {}): ClaimListItem {
   return {
@@ -148,3 +167,17 @@ export function mockBackend(handler: Handler) {
   });
   return calls;
 }
+
+/** GET /cost-model for a trained model (synthetic validation numbers). */
+export const trainedCostModel: CostModelInfo = {
+  name: "payout_mixture", version: "feat_text_lean-1", supports_live_inflation: false, needs_training: true,
+  as_of_date: "2026-09-09", description: "Synthetic three-part model", dollar_year: 2026,
+  trained_at: "2026-11-20T01:23:19Z",
+  report: {
+    validation_year: 2024, train_claims: 4000, test_claims: 1500, production_train_claims: 7000, inflation_rate: 0,
+    by_day: {
+      "0": { n: 1500, miss_median: 1.66, share_inside_range: 0.79, bias_ratio: 1.01 },
+      "30": { n: 1400, miss_median: 1.35, share_inside_range: 0.8, bias_ratio: 1.02 },
+    },
+  },
+};

@@ -1,10 +1,14 @@
 import { ComplexityBadge, StatusBadge } from "../components/Badges";
+import { ComplexityPathCard } from "../components/ComplexityPathCard";
+import { CostPathCard } from "../components/CostPathCard";
 import { CostRangeBar } from "../components/CostRangeBar";
+import { OutcomeChances } from "../components/OutcomeChances";
 import { EstimateHistory } from "../components/EstimateHistory";
 import { SectionCard } from "../components/SectionCard";
 import { SubscoreBars } from "../components/SubscoreBars";
 import { EmptyState, ErrorState, LoadingState } from "../components/StateViews";
-import { formatCurrency, formatDate, formatPercent, formatTimestamp, orMissing } from "../lib/format";
+import { isLookup, modelLabel, snapshotText, useCostModel } from "../lib/costModel";
+import { formatCurrency, formatDate, formatTimestamp, orMissing } from "../lib/format";
 import { hrefFor } from "../lib/router";
 import { useSettings } from "../lib/settingsContext";
 import { useApi } from "../lib/useApi";
@@ -36,6 +40,15 @@ function ClaimInformation({ d }: { d: ClaimDetail }) {
         <Field label="Loss type" value={orMissing(c.loss_type)} />
         <Field label="Loss cause" value={orMissing(c.loss_cause)} />
         <Field label="Loss nature" value={orMissing(c.loss_nature)} />
+        {c.loss_agent !== undefined && <Field label="Loss agent" value={orMissing(c.loss_agent)} />}
+        {c.description !== undefined && (
+          <div className="col-span-full">
+            <dt className="text-xs font-medium text-slate-500">Accident description</dt>
+            <dd className="mt-0.5 whitespace-pre-wrap text-sm text-charcoal" data-testid="claim-description">
+              {c.description ?? "Not recorded"}
+            </dd>
+          </div>
+        )}
       </dl>
     </SectionCard>
   );
@@ -63,9 +76,15 @@ function ComplexityCard({ complexity }: { complexity: ComplexityEstimate | null 
           </div>
           <div>
             <p className="mb-2 text-xs font-medium text-slate-500">Contributing sub-scores</p>
-            <SubscoreBars subscores={complexity.subscores} />
+            <SubscoreBars subscores={complexity.subscores} model={complexity.model} details={complexity.details} />
           </div>
           <div className="sm:col-span-2">
+            {complexity.model === "risk_factors" && (
+              <p className="mb-2 text-xs text-slate-500" data-testid="complexity-model-note">
+                From the trained complexity model, {complexity.snapshot_day ? `as known ${complexity.snapshot_day} days after injury` : "as known at intake"}.
+                {" "}Each sub-score ranks the claim's chance against {complexity.snapshot_day ? "claims at the same stage" : "new claims"} (50 = typical; higher = riskier than more of them).
+              </p>
+            )}
             <p className="mb-1.5 text-xs font-medium text-slate-500">Top reasons{preview !== null && " (saved estimate)"}</p>
             {complexity.reasons.length ? (
               <ol className="space-y-1 text-sm text-charcoal" aria-label="Reason codes">
@@ -94,8 +113,11 @@ function Amount({ label, value, strong = false }: { label: string; value: number
   );
 }
 
-function CostCard({ cost }: { cost: CostEstimate | null }) {
+function CostCard({ cost, closed }: { cost: CostEstimate | null; closed: boolean }) {
+  const costModel = useCostModel();
   const complete = cost && cost.low !== null && cost.median !== null && cost.high !== null;
+  const name = cost?.model ?? (isLookup(costModel) ? "lookup" : costModel!.name);
+  const lookup = name === "lookup";
   return (
     <SectionCard title="Cost estimate" aside={cost?.dollar_year ? `${cost.dollar_year} dollars` : undefined}>
       {!cost || !complete ? (
@@ -108,15 +130,25 @@ function CostCard({ cost }: { cost: CostEstimate | null }) {
             <Amount label="High" value={cost.high} />
           </div>
           <CostRangeBar low={cost.low!} median={cost.median!} high={cost.high!} />
-          <div className="flex items-baseline justify-between border-t border-slate-200 pt-3">
-            <span className="text-sm text-charcoal" title="Heuristic from reference group size and spread; not a calibrated probability">
-              Baseline confidence
-            </span>
-            <span className="text-lg font-semibold tabular-nums text-charcoal" data-testid="cost-confidence">
-              {formatPercent(cost.confidence)}
-            </span>
-          </div>
-          <p className="text-xs text-slate-500">Heuristic indicator, not a probability. Reference group: {orMissing(cost.reference_group)}.</p>
+          {cost.mean !== null && cost.mean !== undefined && (
+            <div className="flex items-baseline justify-between" data-testid="cost-mean">
+              <span className="text-sm text-charcoal" title="The average cost the model expects. Higher than the median because a few claims cost far more; this is the figure to use for reserves.">
+                Average (expected)
+              </span>
+              <span className="text-lg font-semibold tabular-nums text-charcoal">{formatCurrency(cost.mean)}</span>
+            </div>
+          )}
+          <OutcomeChances details={cost.details} />
+          {lookup ? (
+            <p className="border-t border-slate-200 pt-3 text-xs text-slate-500">
+              From the lookup tables. Reference group: {orMissing(cost.reference_group)}.
+            </p>
+          ) : (
+            <p className="border-t border-slate-200 pt-3 text-xs text-slate-500" data-testid="cost-model-note">
+              From the {modelLabel(cost.model)}{cost.model_version ? ` (${cost.model_version})` : ""}, {snapshotText(cost.snapshot_day, closed)}.
+              {" "}Range is the 10th to 90th percentile.
+            </p>
+          )}
         </div>
       )}
     </SectionCard>
@@ -176,10 +208,12 @@ export function ClaimDetailPage({ claimNumber }: { claimNumber: string }) {
       <div className="grid gap-4 lg:grid-cols-[1.25fr_1fr]">
         <ComplexityCard complexity={data.complexity} />
         <div className="space-y-4">
-          <CostCard cost={data.cost} />
+          <CostCard cost={data.cost} closed={data.historical_costs.final_cost !== null} />
           <RecordedFinancials d={data} />
         </div>
       </div>
+      <ComplexityPathCard claimNumber={data.claim.claim_number} dataVersion={dataVersion} />
+      <CostPathCard claimNumber={data.claim.claim_number} dataVersion={dataVersion} />
       <EstimateHistory history={data.history} />
     </div>
   );

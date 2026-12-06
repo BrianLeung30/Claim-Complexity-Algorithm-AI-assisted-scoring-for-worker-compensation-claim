@@ -32,6 +32,20 @@ describe("Claim detail", () => {
     expect(screen.queryByText(/description/i)).not.toBeInTheDocument();
   });
 
+  it("shows the accident description and loss agent when the backend provides them", async () => {
+    const d = detail();
+    openClaim({ ...d, claim: { ...d.claim, description: "Synthetic: lifted a box and strained back.", loss_agent: "Box" } });
+    const info = await screen.findByRole("region", { name: "Claim information" });
+    expect(within(info).getByTestId("claim-description")).toHaveTextContent("Synthetic: lifted a box and strained back.");
+    expect(within(info).getByText("Box")).toBeInTheDocument();
+  });
+
+  it("says when a claim has no description recorded", async () => {
+    const d = detail();
+    openClaim({ ...d, claim: { ...d.claim, description: null, loss_agent: null } });
+    expect(await screen.findByTestId("claim-description")).toHaveTextContent("Not recorded");
+  });
+
   it("shows the overall complexity score separately from its four sub-scores and reasons", async () => {
     openClaim(detail());
     const card = await screen.findByRole("region", { name: "Complexity estimate" });
@@ -69,14 +83,14 @@ describe("Claim detail", () => {
     expect(within(card).getByTitle("Medium complexity · score 74.6 (band preliminary, pending Penser approval)")).toBeInTheDocument();
   });
 
-  it("shows the cost estimate separately with formatted range and baseline confidence", async () => {
+  it("shows the cost estimate separately with formatted range and no confidence number", async () => {
     openClaim(detail());
     const card = await screen.findByRole("region", { name: "Cost estimate" });
     expect(within(card).getByText("$850")).toBeInTheDocument();
     expect(within(card).getByText("$4,301")).toBeInTheDocument();
     expect(within(card).getByText("$26,750")).toBeInTheDocument();
-    expect(within(card).getByText("Baseline confidence")).toBeInTheDocument();
-    expect(within(card).getByTestId("cost-confidence")).toHaveTextContent("48%");
+    expect(within(card).queryByText(/confidence/i)).not.toBeInTheDocument();   // not a real measure yet
+    expect(within(card).queryByText("48%")).not.toBeInTheDocument();
     expect(within(card).getByRole("img", { name: /Estimated cost range \$850 to \$26,750, median \$4,301/ })).toBeInTheDocument();
     expect(within(card).queryByText(/probability of/i)).not.toBeInTheDocument();
   });
