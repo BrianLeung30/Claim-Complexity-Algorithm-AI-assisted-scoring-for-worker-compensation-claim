@@ -1,6 +1,8 @@
 # Sprint 3 Report (November 5 – December 5, 2026)
 
-## YouTube link of Sprint 3 Video (Make this video unlisted)
+## YouTube link of Sprint 3 Video
+
+[Link](https://youtu.be/Ew8EOjuQUfs)
 
 To be finished.
 
